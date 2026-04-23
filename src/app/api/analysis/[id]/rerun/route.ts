@@ -1,14 +1,16 @@
 import { NextResponse } from "next/server";
-import { analyzeFiles } from "@/lib/analysis/run";
-import type { CodeFile } from "@/lib/analysis/checks";
+import { analyzeFiles, type AnalysisResult } from "@/lib/analysis/run";
 import { fetchPrFilesForAnalysis } from "@/lib/github/fetchPrFiles";
+import { fetchContributingGuidelines } from "@/lib/github/fetchContributingGuidelines";
 import { fetchRawPrDiff } from "@/lib/github/diff";
 import { parseGithubPrUrl } from "@/lib/github/parsePrUrl";
+import { Octokit } from "@octokit/rest";
 import {
   buildPrCommentBody,
   createOrUpdatePrComment,
 } from "@/lib/github/postPrComment";
 import { postInlineReviewComments } from "@/lib/github/postInlineReview";
+import { shouldPostPrThreadComments } from "@/lib/github/prCommentPolicy";
 import { extractChangedLines } from "@/lib/analysis/diff-parser";
 import { isDatabaseConfigured, getPrisma } from "@/lib/db";
 import {
@@ -43,15 +45,17 @@ export async function POST(
   }
 
   const input = raw as StoredAnalysisInput;
-  let files: CodeFile[];
   let rerunHeadSha: string | undefined;
   let rerunPrDiff: string | undefined;
+  let result: AnalysisResult;
 
   if (input.kind === "paste") {
     if (!input.files?.length) {
       return NextResponse.json({ error: "Invalid stored paste input." }, { status: 400 });
     }
-    files = input.files;
+    result = await analyzeFiles(input.files, {
+      workspaceId: row.workspaceId,
+    });
   } else if (input.kind === "pr") {
     const token = process.env.GITHUB_TOKEN;
     if (!token) {
@@ -62,9 +66,32 @@ export async function POST(
     }
     try {
       const pr = await fetchPrFilesForAnalysis(input.prUrl, token);
-      files = pr.files;
+      const files = pr.files;
       rerunHeadSha = pr.headSha;
       rerunPrDiff = await fetchRawPrDiff(input.prUrl, token);
+
+      let contributing: string | null = null;
+      const parsedForGuide = parseGithubPrUrl(input.prUrl);
+      if (parsedForGuide && process.env.ENABLE_CONTRIBUTING_GUIDELINES !== "false") {
+        const octokit = new Octokit({ auth: token });
+        contributing = await fetchContributingGuidelines(
+          octokit,
+          parsedForGuide.owner,
+          parsedForGuide.repo,
+          pr.defaultBranch,
+        );
+      }
+
+      result = await analyzeFiles(files, {
+        workspaceId: row.workspaceId,
+        prDiff: rerunPrDiff,
+        prHygiene: {
+          title: pr.title,
+          body: pr.body,
+          authorType: pr.authorType,
+        },
+        contributingGuidelines: contributing,
+      });
     } catch (e) {
       const msg = e instanceof Error ? e.message : "Failed to fetch pull request.";
       return NextResponse.json({ error: msg }, { status: 502 });
@@ -73,17 +100,21 @@ export async function POST(
     return NextResponse.json({ error: "Unknown stored input kind." }, { status: 400 });
   }
 
-  const result = await analyzeFiles(files, {
-    workspaceId: row.workspaceId,
-    prDiff: rerunPrDiff,
-  });
-
   let prCommentPatch: { url: string | null; id: string | null } | undefined;
   if (input.kind === "pr") {
     const shouldPost = process.env.GITHUB_POST_PR_COMMENT !== "false";
     const token = process.env.GITHUB_TOKEN;
     const parsed = parseGithubPrUrl(input.prUrl);
-    if (parsed && shouldPost && token) {
+    const canPost = Boolean(parsed && shouldPost && token);
+    const postThread =
+      canPost &&
+      shouldPostPrThreadComments(result.decision, Boolean(row.prCommentId));
+    if (canPost && !postThread) {
+      console.info(
+        `[github] skip PR summary/inline on rerun (GITHUB_PR_COMMENT_POLICY): verdict=${result.decision}`,
+      );
+    }
+    if (postThread && parsed && token) {
       try {
         const evidence = rerunHeadSha
           ? { owner: parsed.owner, repo: parsed.repo, headSha: rerunHeadSha }
@@ -102,6 +133,7 @@ export async function POST(
 
       if (
         process.env.GITHUB_POST_INLINE_REVIEW_COMMENTS !== "false" &&
+        shouldPostPrThreadComments(result.decision, false) &&
         rerunHeadSha &&
         rerunPrDiff?.trim()
       ) {
