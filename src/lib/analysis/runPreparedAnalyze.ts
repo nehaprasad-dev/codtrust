@@ -1,9 +1,13 @@
-import { analyzeFiles } from "@/lib/analysis/run";
+import { analyzeFiles, type AnalysisResult } from "@/lib/analysis/run";
 import {
   buildPrCommentBody,
   createOrUpdatePrComment,
 } from "@/lib/github/postPrComment";
 import { postInlineReviewComments } from "@/lib/github/postInlineReview";
+import {
+  completeAnalysisCheckRun,
+  createAnalysisCheckRun,
+} from "@/lib/github/checkRuns";
 import { extractChangedLines } from "@/lib/analysis/diff-parser";
 import { isDatabaseConfigured } from "@/lib/db";
 import { canonicalRepoUrl } from "@/lib/github/repoUrl";
@@ -12,6 +16,7 @@ import { logAudit } from "@/lib/auditLog";
 import { saveAnalysis } from "@/lib/persistAnalysis";
 import type { ProgressJob } from "@/lib/queue/jobProgressApi";
 import { deliverAnalysisWebhooks } from "@/lib/webhooks/deliverAnalysis";
+import { shouldPostPrThreadComments } from "@/lib/github/prCommentPolicy";
 import type { PreparedAnalyzeInput } from "./resolveAnalyzeInput";
 
 export type AnalyzePipelineJson = {
@@ -57,14 +62,81 @@ export async function runPreparedAnalyze(
   job?: ProgressJob,
   persistContext?: { userId?: string | null; apiKeyId?: string | null; projectId?: string },
 ): Promise<AnalyzePipelineJson> {
-  const { files, stored, projectId, parsedPr, workspaceId, prDiff, prHeadSha } =
-    input;
+  const {
+    files,
+    stored,
+    projectId,
+    parsedPr,
+    workspaceId,
+    prDiff,
+    prHeadSha,
+    prTitle,
+    prBody,
+    prAuthorType,
+    contributingGuidelines,
+  } = input;
+
+  const ghToken = process.env.GITHUB_TOKEN?.trim();
+  const wantCheckRun =
+    process.env.GITHUB_POST_CHECK_RUN === "true" &&
+    Boolean(parsedPr && ghToken && prHeadSha?.trim());
+
+  let checkRunId: number | null = null;
+  if (wantCheckRun && parsedPr && ghToken && prHeadSha) {
+    checkRunId = await createAnalysisCheckRun({
+      token: ghToken,
+      owner: parsedPr.owner,
+      repo: parsedPr.repo,
+      headSha: prHeadSha,
+      detailsUrl: stored.kind === "pr" ? stored.prUrl.trim() : undefined,
+    });
+  }
 
   await job?.updateProgress({ stage: "analyzing" });
-  const result = await analyzeFiles(files, {
-    workspaceId: workspaceId ?? null,
-    prDiff: prDiff ?? undefined,
-  });
+  let result: AnalysisResult;
+  try {
+    result = await analyzeFiles(files, {
+      workspaceId: workspaceId ?? null,
+      prDiff: prDiff ?? undefined,
+      prHygiene:
+        prTitle != null
+          ? {
+              title: prTitle,
+              body: prBody ?? "",
+              authorType: prAuthorType,
+            }
+          : null,
+      contributingGuidelines: contributingGuidelines ?? null,
+    });
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    if (checkRunId != null && parsedPr && ghToken) {
+      await completeAnalysisCheckRun({
+        token: ghToken,
+        owner: parsedPr.owner,
+        repo: parsedPr.repo,
+        checkRunId,
+        decision: "BLOCK",
+        score: 0,
+        summary: `Analysis pipeline error: ${msg}`,
+        issueCount: 0,
+      });
+    }
+    throw e;
+  }
+
+  if (checkRunId != null && parsedPr && ghToken) {
+    await completeAnalysisCheckRun({
+      token: ghToken,
+      owner: parsedPr.owner,
+      repo: parsedPr.repo,
+      checkRunId,
+      decision: result.decision,
+      score: result.score,
+      summary: result.summary,
+      issueCount: result.issues.length,
+    });
+  }
 
   await job?.updateProgress({ stage: "scoring" });
 
@@ -74,8 +146,14 @@ export async function runPreparedAnalyze(
   let prCommentId: string | null = null;
   if (parsedPr) {
     const shouldPost = process.env.GITHUB_POST_PR_COMMENT !== "false";
-    const ghToken = process.env.GITHUB_TOKEN;
-    if (shouldPost && ghToken) {
+    const postThread =
+      shouldPost && ghToken && shouldPostPrThreadComments(result.decision);
+    if (!postThread && shouldPost && ghToken) {
+      console.info(
+        `[github] skip PR summary/inline (GITHUB_PR_COMMENT_POLICY): verdict=${result.decision}`,
+      );
+    }
+    if (postThread) {
       try {
         const evidence =
           prHeadSha?.trim()
@@ -103,6 +181,7 @@ export async function runPreparedAnalyze(
       // failure here never blocks the summary from being posted.
       if (
         process.env.GITHUB_POST_INLINE_REVIEW_COMMENTS !== "false" &&
+        shouldPostPrThreadComments(result.decision, false) &&
         prHeadSha?.trim() &&
         prDiff?.trim()
       ) {
