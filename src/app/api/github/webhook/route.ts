@@ -26,8 +26,22 @@ type PullRequestPayload = {
   pull_request?: {
     html_url?: string;
     draft?: boolean;
+    body?: string | null;
+    user?: { type?: string };
   };
 };
+
+function shouldSkipPrForMarkers(body: string | undefined | null): boolean {
+  const raw = process.env.GITHUB_WEBHOOK_SKIP_BODY_MARKERS?.trim();
+  if (!raw) return false;
+  const markers = raw
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  if (markers.length === 0) return false;
+  const lower = (body ?? "").toLowerCase();
+  return markers.some((m) => lower.includes(m));
+}
 
 export async function POST(req: Request) {
   const secret = process.env.GITHUB_WEBHOOK_SECRET?.trim();
@@ -73,6 +87,16 @@ export async function POST(req: Request) {
   }
   if (payload.pull_request?.draft === true) {
     return NextResponse.json({ ok: true, ignored: true, reason: "draft_pr" });
+  }
+  if (payload.pull_request?.user?.type === "Bot") {
+    return NextResponse.json({ ok: true, ignored: true, reason: "bot_author" });
+  }
+  if (shouldSkipPrForMarkers(payload.pull_request?.body)) {
+    return NextResponse.json({
+      ok: true,
+      ignored: true,
+      reason: "skip_body_marker",
+    });
   }
   if (!TRIGGER_ACTIONS.has(action)) {
     return NextResponse.json({ ok: true, ignored: true, action });
