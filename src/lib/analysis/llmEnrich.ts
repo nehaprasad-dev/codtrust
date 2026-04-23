@@ -33,6 +33,35 @@ const responseSchema = z.object({
 const MAX_FILES = 8;
 const MAX_CHARS_PER_FILE = 4_000;
 const MAX_CONTEXT_CHARS = 24_000;
+const MAX_GUIDELINES_IN_PROMPT = 6_000;
+
+function buildUserPrompt(args: {
+  useDiffContext: boolean;
+  context: string;
+  guidelines: string;
+  prMeta?: { title: string; body: string };
+}): string {
+  const blocks: string[] = [];
+  if (args.prMeta) {
+    blocks.push(
+      `PR metadata:\nTitle: ${args.prMeta.title}\nDescription:\n${args.prMeta.body.trim() || "(empty)"}`,
+    );
+  }
+  if (args.guidelines.trim()) {
+    const g =
+      args.guidelines.length > MAX_GUIDELINES_IN_PROMPT
+        ? `${args.guidelines.slice(0, MAX_GUIDELINES_IN_PROMPT)}\n… [truncated]`
+        : args.guidelines;
+    blocks.push(`Repository contributing guidelines (excerpt):\n${g}`);
+  }
+  blocks.push(
+    `${args.useDiffContext ? "Diff-scoped view of changes (lines with `>>` are changed; others are context):" : "Files to review (truncated):"}\n\n${args.context}`,
+  );
+  return (
+    `${blocks.join("\n\n")}\n\n` +
+    'Return JSON in this exact shape: {"issues":[{"category":"security|logic|performance|testing|accessibility|maintainability","severity":"low|medium|high|critical","message":"declarative fact with file+line when applicable, no banned words","filePath":"path","lineNumber":number}],"summaryNote":"optional single declarative sentence, no banned words, or omit"}. For guideline-only PR issues per R8, omit filePath and lineNumber.'
+  );
+}
 
 /**
  * Extra review pass using any OpenAI-compatible LLM provider.
@@ -82,6 +111,10 @@ export async function fetchLlmReview(
      * refactor PRs.
      */
     changedRegions?: Record<string, ChangedFileRegion>;
+    /** Excerpt from CONTRIBUTING.md (+ linked docs) for maintainer-style review. */
+    contributingGuidelines?: string;
+    /** PR title and body — only sent when present (PR analysis). */
+    prMeta?: { title: string; body: string };
   },
 ): Promise<{
   issues: AnalysisIssue[];
@@ -156,15 +189,20 @@ export async function fetchLlmReview(
             "",
             "R7. If the change looks sound after honest review, return {\"issues\": []} and omit summaryNote. Zero findings is a trusted, correct answer; padding with weak findings is not.",
             "",
+            "R8. When the repository contributing guidelines block is present, you may file findings that cite only the PR description against those guidelines (no code line). Omit filePath and lineNumber for those.",
+            "",
             "Categories allowed: security, logic, performance, testing, accessibility, maintainability.",
             "Severities allowed: low, medium, high, critical.",
           ].join("\n"),
         },
         {
           role: "user",
-          content:
-            `${useDiffContext ? "Diff-scoped view of changes (lines with `>>` are changed; others are context):" : "Files to review (truncated):"}\n\n${context}\n\n` +
-            'Return JSON in this exact shape: {"issues":[{"category":"security|logic|performance|testing|accessibility|maintainability","severity":"low|medium|high|critical","message":"declarative fact with file+line, no banned words","filePath":"path","lineNumber":number}],"summaryNote":"optional single declarative sentence, no banned words, or omit"}',
+          content: buildUserPrompt({
+            useDiffContext,
+            context,
+            guidelines: opts?.contributingGuidelines ?? "",
+            prMeta: opts?.prMeta,
+          }),
         },
       ],
     });
