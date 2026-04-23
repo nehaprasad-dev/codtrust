@@ -3,6 +3,7 @@ import { loadEnabledCustomRules } from "./customRulesDb";
 import { runDeterministicChecks, type CodeFile } from "./checks";
 import { decisionFromScore } from "./decision";
 import { fetchLlmReview, mergeIssues } from "./llmEnrich";
+import { runDeterministicPrHygiene, type PrHygieneMeta } from "./prHygiene";
 import { buildSummary } from "./summary";
 import {
   dimensionScoresFromIssues,
@@ -139,12 +140,28 @@ function augmentWithTestingFloor(
 
 export async function analyzeFiles(
   files: CodeFile[],
-  options?: { workspaceId?: string | null; prDiff?: string },
+  options?: {
+    workspaceId?: string | null;
+    prDiff?: string;
+    /** PR metadata for maintainer-style hygiene (title/body). */
+    prHygiene?: PrHygieneMeta | null;
+    /** CONTRIBUTING.md aggregate for LLM context (Jacquez-style). */
+    contributingGuidelines?: string | null;
+  },
 ): Promise<AnalysisResult> {
   const customRules = await loadEnabledCustomRules(options?.workspaceId);
   const customIssues = applyCustomRules(files, customRules);
   const deterministic = runDeterministicChecks(files);
   let merged = mergeIssues(deterministic, customIssues);
+
+  const hygieneMeta = options?.prHygiene;
+  if (
+    hygieneMeta &&
+    hygieneMeta.authorType !== "Bot" &&
+    process.env.ENABLE_PR_HYGIENE_CHECKS !== "false"
+  ) {
+    merged = mergeIssues(merged, runDeterministicPrHygiene(hygieneMeta));
+  }
   let summaryNote: string | undefined;
   let usedLlm = false;
 
@@ -161,7 +178,14 @@ export async function analyzeFiles(
     changedRegions = extractChangedLines(options.prDiff).files;
   }
 
-  const llm = await fetchLlmReview(files, { changedRegions });
+  const llm = await fetchLlmReview(files, {
+    changedRegions,
+    contributingGuidelines: options?.contributingGuidelines ?? undefined,
+    prMeta:
+      hygieneMeta && hygieneMeta.authorType !== "Bot"
+        ? { title: hygieneMeta.title, body: hygieneMeta.body }
+        : undefined,
+  });
   let llmProvider = "openai";
   if (llm) {
     merged = mergeIssues(merged, llm.issues);
