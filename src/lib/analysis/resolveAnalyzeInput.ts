@@ -1,11 +1,13 @@
 import type { CodeFile } from "@/lib/analysis/checks";
 import { fetchPrFilesForAnalysis } from "@/lib/github/fetchPrFiles";
+import { fetchContributingGuidelines } from "@/lib/github/fetchContributingGuidelines";
 import { canonicalRepoUrl } from "@/lib/github/repoUrl";
 import { parseGithubPrUrl, type ParsedPrUrl } from "@/lib/github/parsePrUrl";
 import { fetchRawPrDiff } from "@/lib/github/diff";
 import { isDatabaseConfigured, getPrisma } from "@/lib/db";
 import type { StoredAnalysisInput } from "@/lib/persistAnalysis";
 import type { AnalyzeBody } from "@/lib/validation/analyze";
+import { Octokit } from "@octokit/rest";
 
 export type PreparedAnalyzeInput = {
   files: CodeFile[];
@@ -22,6 +24,12 @@ export type PreparedAnalyzeInput = {
    * path re-fetches the PR to obtain a fresh SHA.
    */
   prHeadSha?: string;
+  /** PR title/body for hygiene + LLM context (Jacquez-style maintainer checks). */
+  prTitle?: string;
+  prBody?: string;
+  prAuthorType?: string;
+  /** Aggregated CONTRIBUTING.md text when found. */
+  contributingGuidelines?: string | null;
 };
 
 /**
@@ -42,6 +50,25 @@ export async function resolveAnalyzeInput(
     }
     const pr = await fetchPrFilesForAnalysis(url, token);
     const prDiff = await fetchRawPrDiff(url, token);
+
+    let contributingGuidelines: string | null = null;
+    if (process.env.ENABLE_CONTRIBUTING_GUIDELINES !== "false") {
+      try {
+        const octokit = new Octokit({ auth: token });
+        contributingGuidelines = await fetchContributingGuidelines(
+          octokit,
+          parsed.owner,
+          parsed.repo,
+          pr.defaultBranch,
+        );
+      } catch (e) {
+        console.warn(
+          "[analyze] contributing guidelines fetch skipped:",
+          e instanceof Error ? e.message : e,
+        );
+      }
+    }
+
     let projectId: string | null = null;
     if (isDatabaseConfigured()) {
       const prisma = getPrisma();
@@ -72,6 +99,10 @@ export async function resolveAnalyzeInput(
       workspaceId: body.workspaceId ?? null,
       prDiff,
       prHeadSha: pr.headSha,
+      prTitle: pr.title,
+      prBody: pr.body,
+      prAuthorType: pr.authorType,
+      contributingGuidelines,
     };
   }
 
