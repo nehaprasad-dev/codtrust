@@ -40,7 +40,16 @@ const FULL_CONTENT_THRESHOLD_BYTES = 100 * 1024;
 export async function fetchPrFilesForAnalysis(
   prUrl: string,
   token: string,
-): Promise<{ files: CodeFile[]; repoUrl: string; title: string; headSha: string }> {
+): Promise<{
+  files: CodeFile[];
+  repoUrl: string;
+  title: string;
+  body: string;
+  headSha: string;
+  authorLogin: string;
+  authorType: string;
+  defaultBranch: string | null;
+}> {
   const parsed = parseGithubPrUrl(prUrl);
   if (!parsed) {
     throw new Error("Invalid GitHub pull request URL.");
@@ -56,6 +65,15 @@ export async function fetchPrFilesForAnalysis(
   });
 
   const headSha = pr.head.sha;
+  const body = typeof pr.body === "string" ? pr.body : "";
+  const authorLogin =
+    pr.user && typeof pr.user.login === "string" ? pr.user.login : "";
+  const authorType =
+    pr.user && typeof pr.user.type === "string" ? pr.user.type : "User";
+  const defaultBranch =
+    typeof pr.base?.repo?.default_branch === "string"
+      ? pr.base.repo.default_branch
+      : null;
   const { data: prFiles } = await octokit.pulls.listFiles({
     owner,
     repo,
@@ -106,7 +124,11 @@ export async function fetchPrFilesForAnalysis(
     files,
     repoUrl: repoUrlFromParsed(parsed),
     title: pr.title ?? `${owner}/${repo}#${pull_number}`,
+    body,
     headSha,
+    authorLogin,
+    authorType,
+    defaultBranch,
   };
 }
 
