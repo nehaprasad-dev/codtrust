@@ -24,7 +24,17 @@ export function useAutoAnalyzeSubscriptions(enabled: boolean) {
       const res = await fetch("/api/github/subscriptions", {
         credentials: "include",
       });
-      const data = (await res.json()) as SubscriptionsPayload & { error?: string };
+      const text = await res.text();
+      let data: SubscriptionsPayload & { error?: string };
+      try {
+        data = (text ? JSON.parse(text) : {}) as SubscriptionsPayload & {
+          error?: string;
+        };
+      } catch {
+        throw new Error(
+          `Subscriptions request failed (${res.status}). Open Vercel → this deployment → Logs — often DATABASE_URL or pending Prisma migrations.`,
+        );
+      }
       if (!res.ok) throw new Error(data.error ?? "Failed to load subscriptions.");
       return data;
     },
@@ -82,7 +92,15 @@ export function AutoAnalyzeToggle({
         method: "DELETE",
         credentials: "include",
       });
-      const data = (await res.json()) as { error?: string };
+      const text = await res.text();
+      let data: { error?: string };
+      try {
+        data = (text ? JSON.parse(text) : {}) as { error?: string };
+      } catch {
+        throw new Error(
+          `Disable auto-analyze failed (${res.status}). Check Vercel logs.`,
+        );
+      }
       if (!res.ok) throw new Error(data.error ?? "Could not disable auto-analyze.");
       return { fullName, enabled: false };
     },

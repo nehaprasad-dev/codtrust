@@ -74,18 +74,29 @@ export async function GET() {
   if (typeof userIdOrResp !== "string") return userIdOrResp;
 
   const prisma = getPrisma();
-  const rows = await prisma.repoSubscription.findMany({
-    where: { userId: userIdOrResp },
-    orderBy: { createdAt: "desc" },
-    select: {
-      fullName: true,
-      owner: true,
-      repo: true,
-      enabled: true,
-      createdAt: true,
-    },
-  });
-  return NextResponse.json({ items: rows });
+  try {
+    const rows = await prisma.repoSubscription.findMany({
+      where: { userId: userIdOrResp },
+      orderBy: { createdAt: "desc" },
+      select: {
+        fullName: true,
+        owner: true,
+        repo: true,
+        enabled: true,
+        createdAt: true,
+      },
+    });
+    return NextResponse.json({ items: rows });
+  } catch (e) {
+    console.error("[subscriptions GET]", e);
+    return NextResponse.json<Err>(
+      {
+        error:
+          "Could not load subscriptions from the database. Set DATABASE_URL on Vercel, then run `npx prisma migrate deploy` against that database (see Vercel build logs if migrations are missing).",
+      },
+      { status: 500 },
+    );
+  }
 }
 
 export async function POST(req: NextRequest) {
