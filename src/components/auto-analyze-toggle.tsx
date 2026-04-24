@@ -12,6 +12,12 @@ type Subscription = {
 
 type SubscriptionsPayload = { items: Subscription[] };
 
+function tryParseJson<T>(raw: string): T {
+  const t = raw.trim();
+  if (!t) return {} as T;
+  return JSON.parse(t) as T;
+}
+
 /**
  * Single shared query: the set of repos the signed-in user has
  * enabled for auto-analyze. Each toggle reads from this shared cache
@@ -27,12 +33,10 @@ export function useAutoAnalyzeSubscriptions(enabled: boolean) {
       const text = await res.text();
       let data: SubscriptionsPayload & { error?: string };
       try {
-        data = (text ? JSON.parse(text) : {}) as SubscriptionsPayload & {
-          error?: string;
-        };
+        data = tryParseJson(text);
       } catch {
         throw new Error(
-          `Subscriptions request failed (${res.status}). Open Vercel → this deployment → Logs — often DATABASE_URL or pending Prisma migrations.`,
+          `Subscriptions failed (${res.status}). Hard-refresh the page (Ctrl+Shift+R). If it persists: run \`npx prisma db push\` with your Neon DATABASE_URL, then Redeploy on Vercel.`,
         );
       }
       if (!res.ok) throw new Error(data.error ?? "Failed to load subscriptions.");
@@ -75,11 +79,15 @@ export function AutoAnalyzeToggle({
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ owner, repo }),
         });
-        const data = (await res.json()) as {
-          fullName?: string;
-          enabled?: boolean;
-          error?: string;
-        };
+        const text = await res.text();
+        let data: { fullName?: string; enabled?: boolean; error?: string };
+        try {
+          data = tryParseJson(text);
+        } catch {
+          throw new Error(
+            `Enable auto-analyze failed (${res.status}). Hard-refresh, then check Vercel logs — often DB schema (\`prisma db push\`) or GITHUB_WEBHOOK_SECRET.`,
+          );
+        }
         if (!res.ok) throw new Error(data.error ?? "Could not enable auto-analyze.");
         return { fullName: data.fullName ?? fullName, enabled: true };
       }
@@ -95,7 +103,7 @@ export function AutoAnalyzeToggle({
       const text = await res.text();
       let data: { error?: string };
       try {
-        data = (text ? JSON.parse(text) : {}) as { error?: string };
+        data = tryParseJson(text);
       } catch {
         throw new Error(
           `Disable auto-analyze failed (${res.status}). Check Vercel logs.`,

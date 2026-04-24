@@ -55,6 +55,11 @@ function errorResponse(
   return NextResponse.json<Err>({ error: message }, { status: 500 });
 }
 
+/** Never let this route throw — empty 500 bodies break the Connect page JSON client. */
+function fatalJson(message: string, status = 500) {
+  return NextResponse.json<Err>({ error: message }, { status });
+}
+
 async function requireSignedInUserId(): Promise<string | NextResponse<Err>> {
   const session = await auth();
   if (!session?.user?.id) {
@@ -64,17 +69,17 @@ async function requireSignedInUserId(): Promise<string | NextResponse<Err>> {
 }
 
 export async function GET() {
-  if (!isDatabaseConfigured()) {
-    return NextResponse.json<Err>(
-      { error: "DATABASE_URL is not configured." },
-      { status: 503 },
-    );
-  }
-  const userIdOrResp = await requireSignedInUserId();
-  if (typeof userIdOrResp !== "string") return userIdOrResp;
-
-  const prisma = getPrisma();
   try {
+    if (!isDatabaseConfigured()) {
+      return NextResponse.json<Err>(
+        { error: "DATABASE_URL is not configured." },
+        { status: 503 },
+      );
+    }
+    const userIdOrResp = await requireSignedInUserId();
+    if (typeof userIdOrResp !== "string") return userIdOrResp;
+
+    const prisma = getPrisma();
     const rows = await prisma.repoSubscription.findMany({
       where: { userId: userIdOrResp },
       orderBy: { createdAt: "desc" },
@@ -89,164 +94,170 @@ export async function GET() {
     return NextResponse.json({ items: rows });
   } catch (e) {
     console.error("[subscriptions GET]", e);
-    return NextResponse.json<Err>(
-      {
-        error:
-          "Could not load subscriptions from the database. Set DATABASE_URL on Vercel, then run `npx prisma migrate deploy` against that database (see Vercel build logs if migrations are missing).",
-      },
-      { status: 500 },
+    return fatalJson(
+      "Could not load subscriptions. From your laptop run: DATABASE_URL=\"(from Vercel)\" npx prisma db push — use Neon’s direct (non-pooler) URL if connection fails. Then Redeploy on Vercel.",
+      500,
     );
   }
 }
 
 export async function POST(req: NextRequest) {
-  if (!isDatabaseConfigured()) {
-    return NextResponse.json<Err>(
-      { error: "DATABASE_URL is not configured." },
-      { status: 503 },
-    );
-  }
-  const userIdOrResp = await requireSignedInUserId();
-  if (typeof userIdOrResp !== "string") return userIdOrResp;
-  const userId = userIdOrResp;
-
-  const accessToken = await getGitHubAccessTokenFromRequest(req);
-  if (!accessToken) {
-    return NextResponse.json<Err>(
-      {
-        error:
-          "GitHub access token missing. Sign out and sign back in so we can read your OAuth token.",
-      },
-      { status: 401 },
-    );
-  }
-
-  let body: unknown;
   try {
-    body = await req.json();
-  } catch {
-    return NextResponse.json<Err>({ error: "Invalid JSON body." }, { status: 400 });
-  }
-  const parsed = postBodySchema.safeParse(body);
-  if (!parsed.success) {
-    return NextResponse.json<Err>(
-      { error: "Request body must include `owner` and `repo`." },
-      { status: 400 },
-    );
-  }
-  const { owner, repo } = parsed.data;
-  const fullName = `${owner}/${repo}`;
+    if (!isDatabaseConfigured()) {
+      return NextResponse.json<Err>(
+        { error: "DATABASE_URL is not configured." },
+        { status: 503 },
+      );
+    }
+    const userIdOrResp = await requireSignedInUserId();
+    if (typeof userIdOrResp !== "string") return userIdOrResp;
+    const userId = userIdOrResp;
 
-  const prisma = getPrisma();
+    const accessToken = await getGitHubAccessTokenFromRequest(req);
+    if (!accessToken) {
+      return NextResponse.json<Err>(
+        {
+          error:
+            "GitHub access token missing. Sign out and sign back in so we can read your OAuth token.",
+        },
+        { status: 401 },
+      );
+    }
 
-  // Already subscribed and enabled? Return the existing row — no
-  // GitHub round-trip needed, keeps the UI snappy on re-click.
-  const existing = await prisma.repoSubscription.findUnique({
-    where: { fullName },
-    select: { userId: true, enabled: true, hookId: true },
-  });
-  if (existing && existing.userId === userId && existing.enabled) {
-    return NextResponse.json<Ok<{ fullName: string; enabled: true; adopted: boolean }>>(
-      { ok: true, fullName, enabled: true, adopted: true },
-    );
-  }
+    let body: unknown;
+    try {
+      body = await req.json();
+    } catch {
+      return NextResponse.json<Err>({ error: "Invalid JSON body." }, { status: 400 });
+    }
+    const parsed = postBodySchema.safeParse(body);
+    if (!parsed.success) {
+      return NextResponse.json<Err>(
+        { error: "Request body must include `owner` and `repo`." },
+        { status: 400 },
+      );
+    }
+    const { owner, repo } = parsed.data;
+    const fullName = `${owner}/${repo}`;
 
-  let installed;
-  try {
-    installed = await installRepoWebhook({ accessToken, owner, repo });
-  } catch (e) {
-    return errorResponse(e, "Failed to install webhook on repository.");
-  }
+    const prisma = getPrisma();
 
-  try {
-    await prisma.repoSubscription.upsert({
+    // Already subscribed and enabled? Return the existing row — no
+    // GitHub round-trip needed, keeps the UI snappy on re-click.
+    const existing = await prisma.repoSubscription.findUnique({
       where: { fullName },
-      update: {
-        userId,
-        owner,
-        repo,
-        hookId: installed.hookId,
-        enabled: true,
-      },
-      create: {
-        userId,
-        owner,
-        repo,
-        fullName,
-        hookId: installed.hookId,
-        enabled: true,
-      },
+      select: { userId: true, enabled: true, hookId: true },
     });
+    if (existing && existing.userId === userId && existing.enabled) {
+      return NextResponse.json<Ok<{ fullName: string; enabled: true; adopted: boolean }>>(
+        { ok: true, fullName, enabled: true, adopted: true },
+      );
+    }
+
+    let installed;
+    try {
+      installed = await installRepoWebhook({ accessToken, owner, repo });
+    } catch (e) {
+      return errorResponse(e, "Failed to install webhook on repository.");
+    }
+
+    try {
+      await prisma.repoSubscription.upsert({
+        where: { fullName },
+        update: {
+          userId,
+          owner,
+          repo,
+          hookId: installed.hookId,
+          enabled: true,
+        },
+        create: {
+          userId,
+          owner,
+          repo,
+          fullName,
+          hookId: installed.hookId,
+          enabled: true,
+        },
+      });
+    } catch (e) {
+      return errorResponse(
+        e,
+        "Webhook was installed on GitHub but we could not save it locally. Try again to reconcile.",
+      );
+    }
+
+    return NextResponse.json<Ok<{ fullName: string; enabled: true; adopted: boolean }>>(
+      { ok: true, fullName, enabled: true, adopted: installed.adopted },
+    );
   } catch (e) {
-    // The webhook is live on GitHub but we couldn't record it. The
-    // next POST for the same repo will adopt the orphan hook; surface
-    // the DB error so the user can retry.
-    return errorResponse(
-      e,
-      "Webhook was installed on GitHub but we could not save it locally. Try again to reconcile.",
+    console.error("[subscriptions POST]", e);
+    return fatalJson(
+      "Auto-analyze toggle failed unexpectedly. Run `npx prisma db push` against your Neon DB (direct URL), set GITHUB_WEBHOOK_SECRET on Vercel, then redeploy.",
+      500,
     );
   }
-
-  return NextResponse.json<Ok<{ fullName: string; enabled: true; adopted: boolean }>>(
-    { ok: true, fullName, enabled: true, adopted: installed.adopted },
-  );
 }
 
 export async function DELETE(req: NextRequest) {
-  if (!isDatabaseConfigured()) {
-    return NextResponse.json<Err>(
-      { error: "DATABASE_URL is not configured." },
-      { status: 503 },
-    );
-  }
-  const userIdOrResp = await requireSignedInUserId();
-  if (typeof userIdOrResp !== "string") return userIdOrResp;
-  const userId = userIdOrResp;
-
-  const accessToken = await getGitHubAccessTokenFromRequest(req);
-  if (!accessToken) {
-    return NextResponse.json<Err>(
-      {
-        error:
-          "GitHub access token missing. Sign out and sign back in so we can read your OAuth token.",
-      },
-      { status: 401 },
-    );
-  }
-
-  const fullName = new URL(req.url).searchParams.get("fullName")?.trim();
-  if (!fullName || !/^[^/]+\/[^/]+$/.test(fullName)) {
-    return NextResponse.json<Err>(
-      { error: "fullName must be provided as `owner/repo`." },
-      { status: 400 },
-    );
-  }
-
-  const prisma = getPrisma();
-  const row = await prisma.repoSubscription.findUnique({
-    where: { fullName },
-  });
-  if (!row || row.userId !== userId) {
-    // Don't leak existence of another user's row — same 404 shape.
-    return NextResponse.json<Err>(
-      { error: "No subscription found for this repository." },
-      { status: 404 },
-    );
-  }
-
   try {
-    await uninstallRepoWebhook({
-      accessToken,
-      owner: row.owner,
-      repo: row.repo,
-      hookId: row.hookId,
-    });
-  } catch (e) {
-    return errorResponse(e, "Failed to remove the webhook from GitHub.");
-  }
+    if (!isDatabaseConfigured()) {
+      return NextResponse.json<Err>(
+        { error: "DATABASE_URL is not configured." },
+        { status: 503 },
+      );
+    }
+    const userIdOrResp = await requireSignedInUserId();
+    if (typeof userIdOrResp !== "string") return userIdOrResp;
+    const userId = userIdOrResp;
 
-  await prisma.repoSubscription.delete({ where: { fullName } });
-  return NextResponse.json<Ok<{ fullName: string; enabled: false }>>(
-    { ok: true, fullName, enabled: false },
-  );
+    const accessToken = await getGitHubAccessTokenFromRequest(req);
+    if (!accessToken) {
+      return NextResponse.json<Err>(
+        {
+          error:
+            "GitHub access token missing. Sign out and sign back in so we can read your OAuth token.",
+        },
+        { status: 401 },
+      );
+    }
+
+    const fullName = new URL(req.url).searchParams.get("fullName")?.trim();
+    if (!fullName || !/^[^/]+\/[^/]+$/.test(fullName)) {
+      return NextResponse.json<Err>(
+        { error: "fullName must be provided as `owner/repo`." },
+        { status: 400 },
+      );
+    }
+
+    const prisma = getPrisma();
+    const row = await prisma.repoSubscription.findUnique({
+      where: { fullName },
+    });
+    if (!row || row.userId !== userId) {
+      return NextResponse.json<Err>(
+        { error: "No subscription found for this repository." },
+        { status: 404 },
+      );
+    }
+
+    try {
+      await uninstallRepoWebhook({
+        accessToken,
+        owner: row.owner,
+        repo: row.repo,
+        hookId: row.hookId,
+      });
+    } catch (e) {
+      return errorResponse(e, "Failed to remove the webhook from GitHub.");
+    }
+
+    await prisma.repoSubscription.delete({ where: { fullName } });
+    return NextResponse.json<Ok<{ fullName: string; enabled: false }>>(
+      { ok: true, fullName, enabled: false },
+    );
+  } catch (e) {
+    console.error("[subscriptions DELETE]", e);
+    return fatalJson("Could not remove subscription. Check database and Vercel logs.", 500);
+  }
 }
